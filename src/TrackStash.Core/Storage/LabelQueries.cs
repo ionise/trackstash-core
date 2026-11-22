@@ -1,6 +1,6 @@
 namespace TrackStash.Core.Storage;
 
-public enum LabelSortField { Name, SortName, Id }
+public enum LabelSortField { Name, SortName, Id, Missing }
 
 public sealed record LabelQuery
 {
@@ -12,12 +12,15 @@ public sealed record LabelQuery
     public string? ExternalId { get; init; }
     public LabelSortField SortBy { get; init; } = LabelSortField.Name;
     public bool Descending { get; init; }
+    public string? Media { get; init; }
 
     public void Validate()
     {
         if (Page < 1) throw new ArgumentOutOfRangeException(nameof(Page));
         if (PageSize is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(PageSize));
         if (!Enum.IsDefined(SortBy)) throw new ArgumentOutOfRangeException(nameof(SortBy));
+        if (Media is not (null or "none" or "partial" or "complete" or "no-tracks"))
+            throw new ArgumentException("Label media filter must be none, partial, complete or no-tracks.", nameof(Media));
         if (Source is not null && string.IsNullOrWhiteSpace(Source))
             throw new ArgumentException("Source cannot be blank.", nameof(Source));
         if (ExternalId is not null && string.IsNullOrWhiteSpace(ExternalId))
@@ -31,7 +34,7 @@ public sealed record LabelQuery
     }
 }
 
-public sealed record LabelListItem(string Id, string? Name, string? SortName, string Version);
+public sealed record LabelListItem(string Id, string? Name, string? SortName, string Version, int RecordingCount = 0, int CoveredRecordingCount = 0);
 
 public sealed record LabelPage(IReadOnlyList<LabelListItem> Items, int Total, int Page, int PageSize);
 

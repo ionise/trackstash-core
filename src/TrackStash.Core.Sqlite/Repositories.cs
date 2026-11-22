@@ -474,24 +474,48 @@ internal sealed class SqliteReleaseRepository : IReleaseRepository
     public async ValueTask<CatalogReleasePage> QueryAsync(ReleaseQuery query, CancellationToken cancellationToken = default)
     {
         query.Validate();
+        const string source = """
+            WITH linked AS (
+              SELECT DISTINCT m.recording_id FROM media_file_recording_match m
+              JOIN media_file f ON f.media_file_id=m.media_file_id WHERE m.override_state IN (1,3)
+            ),
+            coverage AS (
+              SELECT p.release_id,count(*) AS total,count(l.recording_id) AS covered
+              FROM release_recording p LEFT JOIN linked l ON l.recording_id=p.recording_id GROUP BY p.release_id
+            )
+            """;
         const string predicate = """
             (@q='' OR instr(lower(coalesce(r.title,r.name,'')),lower(@q))>0
               OR instr(lower(coalesce(r.catalog_number,'')),lower(@q))>0)
             AND (@label IS NULL OR EXISTS(SELECT 1 FROM release_label_link ll WHERE ll.release_id=r.release_id AND ll.label_id=@label))
+            AND (@media IS NULL
+              OR (@media='no-tracks' AND coalesce(c.total,0)=0)
+              OR (@media='none' AND c.total>0 AND c.covered=0)
+              OR (@media='partial' AND c.covered>0 AND c.covered<c.total)
+              OR (@media='complete' AND c.total>0 AND c.covered=c.total))
             """;
         using var command = _connection.CreateCommand();
         command.Transaction = _transaction;
         command.Parameters.AddWithValue("@q", query.Search ?? "");
         command.Parameters.AddWithValue("@label", query.LabelId ?? (object)DBNull.Value);
-        command.CommandText = $"SELECT count(*) FROM release r WHERE {predicate}";
+        command.Parameters.AddWithValue("@media", query.Media ?? (object)DBNull.Value);
+        command.CommandText = source + $" SELECT count(*) FROM release r LEFT JOIN coverage c ON c.release_id=r.release_id WHERE {predicate}";
         var total = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
-        command.CommandText = $"""
+        var direction = query.Descending ? "DESC" : "ASC";
+        var order = query.Sort switch
+        {
+            "date" => $"r.publish_date IS NULL,r.publish_date {direction}",
+            "catalog" => $"r.catalog_number IS NULL,r.catalog_number COLLATE NOCASE {direction}",
+            "missing" => $"(coalesce(c.total,0)-coalesce(c.covered,0)) {direction}",
+            _ => $"coalesce(r.title,r.name,'') COLLATE NOCASE {direction}",
+        };
+        command.CommandText = source + $"""
             SELECT r.release_id,coalesce(r.title,r.name),r.catalog_number,r.publish_date,
               (SELECT ll.label_id FROM release_label_link ll WHERE ll.release_id=r.release_id ORDER BY ll.is_primary DESC,ll.label_id LIMIT 1),
               (SELECT l.name FROM release_label_link ll JOIN label l ON l.label_id=ll.label_id WHERE ll.release_id=r.release_id ORDER BY ll.is_primary DESC,ll.label_id LIMIT 1),
-              (SELECT count(*) FROM release_recording rr WHERE rr.release_id=r.release_id)
-            FROM release r WHERE {predicate}
-            ORDER BY coalesce(r.title,r.name,'') COLLATE NOCASE,r.release_id LIMIT @size OFFSET @offset
+              coalesce(c.total,0),coalesce(c.covered,0)
+            FROM release r LEFT JOIN coverage c ON c.release_id=r.release_id WHERE {predicate}
+            ORDER BY {order},r.release_id LIMIT @size OFFSET @offset
             """;
         command.Parameters.AddWithValue("@size", query.PageSize);
         command.Parameters.AddWithValue("@offset", ((long)query.Page - 1) * query.PageSize);
@@ -499,7 +523,7 @@ internal sealed class SqliteReleaseRepository : IReleaseRepository
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         string? Text(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            items.Add(new(reader.GetString(0), Text(1), Text(2), Text(3), Text(4), Text(5), reader.GetInt32(6)));
+            items.Add(new(reader.GetString(0), Text(1), Text(2), Text(3), Text(4), Text(5), reader.GetInt32(6), reader.GetInt32(7)));
         return new(items, total, query.Page, query.PageSize);
     }
     private readonly SqliteConnection _connection;
@@ -1347,6 +1371,18 @@ internal sealed class SqliteMatchRepository : IMatchRepository
     {
         _connection = connection;
         _transaction = transaction;
+    }
+
+    public async ValueTask<IReadOnlyList<string>> ListMatchedMediaIdsAsync(string prefix, CancellationToken cancellationToken = default)
+    {
+        using var cmd = _connection.CreateCommand();
+        cmd.Transaction = _transaction;
+        cmd.CommandText = "SELECT media_file_id FROM media_file_recording_match WHERE substr(media_file_id,1,length(@prefix))=@prefix";
+        cmd.Parameters.AddWithValue("@prefix", prefix);
+        var ids = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) ids.Add(reader.GetString(0));
+        return ids;
     }
 
     public async ValueTask<MatchRecord?> GetBestMatchByMediaFileIdAsync(string mediaFileId, CancellationToken cancellationToken = default)

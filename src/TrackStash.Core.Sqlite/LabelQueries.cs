@@ -11,6 +11,20 @@ internal sealed partial class SqliteLabelRepository
         ArgumentNullException.ThrowIfNull(query);
         query.Validate();
         _connection.CreateFunction<string?, string>("trackstash_normalize", EntityNameNormalizer.NormalizeStrict, isDeterministic: true);
+        const string source = """
+            WITH linked AS (
+              SELECT DISTINCT m.recording_id FROM media_file_recording_match m
+              JOIN media_file f ON f.media_file_id=m.media_file_id WHERE m.override_state IN (1,3)
+            ),
+            label_recordings AS (
+              SELECT DISTINCT ll.label_id,p.recording_id FROM release_label_link ll
+              JOIN release_recording p ON p.release_id=ll.release_id
+            ),
+            coverage AS (
+              SELECT lr.label_id,count(*) AS total,count(linked.recording_id) AS covered
+              FROM label_recordings lr LEFT JOIN linked ON linked.recording_id=lr.recording_id GROUP BY lr.label_id
+            )
+            """;
         const string filter = """
             WHERE (@search IS NULL OR instr(trackstash_normalize(l.name), @search) > 0
                 OR EXISTS (SELECT 1 FROM label_alias a WHERE a.label_id = l.label_id
@@ -19,6 +33,11 @@ internal sealed partial class SqliteLabelRepository
               AND (@source IS NULL OR EXISTS (SELECT 1 FROM label_external_ref r
                     WHERE r.label_id = l.label_id AND r.source = @source
                       AND (@externalId IS NULL OR r.external_id = @externalId)))
+              AND (@media IS NULL
+                OR (@media='no-tracks' AND coalesce(v.total,0)=0)
+                OR (@media='none' AND v.total>0 AND v.covered=0)
+                OR (@media='partial' AND v.covered>0 AND v.covered<v.total)
+                OR (@media='complete' AND v.total>0 AND v.covered=v.total))
             """;
         using var cmd = _connection.CreateCommand();
         cmd.Transaction = _transaction;
@@ -26,18 +45,21 @@ internal sealed partial class SqliteLabelRepository
         cmd.Parameters.AddWithValue("@normalizedName", (object?)query.NormalizedName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@source", (object?)query.Source ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@externalId", (object?)query.ExternalId ?? DBNull.Value);
-        cmd.CommandText = $"SELECT COUNT(*) FROM label l {filter}";
+        cmd.Parameters.AddWithValue("@media", (object?)query.Media ?? DBNull.Value);
+        cmd.CommandText = source + $" SELECT COUNT(*) FROM label l LEFT JOIN coverage v ON v.label_id=l.label_id {filter}";
         var total = checked((int)(long)(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
         var column = query.SortBy switch
         {
             LabelSortField.Name => "l.name",
             LabelSortField.SortName => "l.sort_name",
             LabelSortField.Id => "l.label_id",
+            LabelSortField.Missing => "(coalesce(v.total,0)-coalesce(v.covered,0))",
             _ => throw new ArgumentOutOfRangeException(nameof(query)),
         };
         var direction = query.Descending ? "DESC" : "ASC";
-        cmd.CommandText = $"""
-            SELECT l.label_id, l.name, l.sort_name, l.version FROM label l
+        cmd.CommandText = source + $"""
+            SELECT l.label_id, l.name, l.sort_name, l.version,coalesce(v.total,0),coalesce(v.covered,0)
+            FROM label l LEFT JOIN coverage v ON v.label_id=l.label_id
             {filter}
             ORDER BY {column} {direction}, l.label_id ASC
             LIMIT @limit OFFSET @offset
@@ -48,7 +70,7 @@ internal sealed partial class SqliteLabelRepository
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             items.Add(new LabelListItem(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
+                reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetInt32(5)));
         return new LabelPage(items, total, query.Page, query.PageSize);
     }
 

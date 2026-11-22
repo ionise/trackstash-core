@@ -181,6 +181,34 @@ public sealed class SqlitePurchaseReleaseSource : IPurchaseReleaseSource
         catch (SqliteException ex) { throw new PurchaseSourceUnavailableException("The Beatport cache schema could not be read.", ex); }
     }
 
+    public sealed record CachedEntity(string Json, string FetchedUtc);
+
+    /// <summary>Inspects broker observations with the same validation and digest rules as the SQLite source.</summary>
+    public static async Task<PurchaseReleaseInspection> InspectCachedAsync(long releaseId, PurchaseReleaseQuery query,
+        CachedEntity release, Func<long, CancellationToken, Task<CachedEntity?>> loadTrack, CancellationToken cancellationToken = default)
+    {
+        query.Validate();
+        if (releaseId <= 0 || query.Search is not null)
+            throw new PurchaseSourceValidationException("Use a positive release ID and pagination only for inspection.");
+        async Task<Dictionary<long, List<TrackObservation>>> Load(long[] ids, CancellationToken ct)
+        {
+            var result = new Dictionary<long, List<TrackObservation>>();
+            long bytes = 0;
+            foreach (var id in ids)
+            {
+                var entity = await loadTrack(id, ct).ConfigureAwait(false);
+                if (entity is null) continue;
+                bytes += Encoding.UTF8.GetByteCount(entity.Json);
+                if (bytes > 32 * 1024 * 1024)
+                    throw new PurchaseSourceUnavailableException("Release inspection exceeds the supported total payload size.");
+                result[id] = [new(entity.Json, entity.FetchedUtc)];
+            }
+            return result;
+        }
+        var inspection = await InspectCoreAsync(releaseId, release.Json, release.FetchedUtc, query, Load, cancellationToken).ConfigureAwait(false);
+        return inspection with { SourceKind = "catalog_cache" };
+    }
+
     private static async Task<PurchaseReleaseInspection> InspectCoreAsync(long releaseId, string? payload, string? fetched, PurchaseReleaseQuery query,
         Func<long[], CancellationToken, Task<Dictionary<long, List<TrackObservation>>>> loadTracks, CancellationToken cancellationToken)
     {

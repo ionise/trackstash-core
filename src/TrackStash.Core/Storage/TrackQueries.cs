@@ -6,9 +6,9 @@ namespace TrackStash.Core.Storage;
 /// </summary>
 public sealed record TrackQuery(int Page = 1, int PageSize = 25, string? Search = null, string? ReleaseId = null,
     string? LabelId = null, string? ArtistId = null, string? Role = null, string? RecordingId = null,
-    bool GroupByRecording = false, string? Sort = null, bool? Descending = null)
+    bool GroupByRecording = false, string? Sort = null, bool? Descending = null, string? Media = null)
 {
-    public static readonly IReadOnlyList<string> Sorts = ["date", "title", "artist", "release", "order"];
+    public static readonly IReadOnlyList<string> Sorts = ["date", "title", "artist", "release", "order", "copies"];
 
     /// <summary>Release lists default to release order; every other list defaults to newest release first.</summary>
     public string EffectiveSort => Sort ?? (ReleaseId is not null ? "order" : "date");
@@ -28,6 +28,8 @@ public sealed record TrackQuery(int Page = 1, int PageSize = 25, string? Search 
             throw new ReleaseQueryValidationException($"Track sort must be one of {string.Join(", ", Sorts)}.");
         if (Sort == "order" && ReleaseId is null)
             throw new ReleaseQueryValidationException("Track order sort requires a release filter.");
+        if (Media is not (null or "none" or "linked"))
+            throw new ReleaseQueryValidationException("Track media filter must be none or linked.");
     }
 }
 

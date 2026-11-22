@@ -160,6 +160,9 @@ public interface IMediaFileRepository
 
 public interface IMatchRepository
 {
+    ValueTask<IReadOnlyList<string>> ListMatchedMediaIdsAsync(string prefix, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Match listing is not supported by this storage provider.");
+
     ValueTask<MatchRecord?> GetBestMatchByMediaFileIdAsync(string mediaFileId, CancellationToken cancellationToken = default);
 
     ValueTask<IReadOnlyList<MatchCandidate>> GetCandidatesByMediaFileIdAsync(string mediaFileId, CancellationToken cancellationToken = default);

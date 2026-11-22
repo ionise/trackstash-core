@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using TrackStash.Core.Normalization;
 using TrackStash.Core.Storage;
 
 namespace TrackStash.Core.Sqlite;
@@ -27,6 +28,7 @@ internal sealed class SqliteReleaseImportRepository(SqliteConnection connection,
     public async ValueTask<IReadOnlyList<ReleaseImportCandidate>> FindCandidatesAsync(CatalogEntityKind kind, string normalizedName,
         string? isrc = null, CancellationToken cancellationToken = default)
     {
+        connection.CreateFunction<string?, string>("trackstash_import_normalize", EntityNameNormalizer.NormalizeStrict, isDeterministic: true);
         var table = kind switch { CatalogEntityKind.Artist => "artist", CatalogEntityKind.Release => "release",
             CatalogEntityKind.Recording => "recording", _ => throw new CatalogFoundationValidationException("Invalid entity kind.") };
         var extra = kind == CatalogEntityKind.Recording ? ",mix_name,isrc" : ",NULL,NULL";
@@ -34,7 +36,8 @@ internal sealed class SqliteReleaseImportRepository(SqliteConnection connection,
         var providerIds = $"SELECT external_id FROM {table}_external_ref r WHERE r.{table}_id=c.{table}_id AND r.source='beatport'" +
             (kind == CatalogEntityKind.Recording ? " UNION SELECT p.external_id FROM release_recording rr JOIN placement_external_ref p ON p.placement_id=rr.placement_id WHERE rr.recording_id=c.recording_id AND p.source='beatport'" : "");
         using var command = Command($"SELECT {table}_id,coalesce(name,{(kind == CatalogEntityKind.Artist ? "name" : "title")}){extra}," +
-            $"(SELECT json_group_array(external_id) FROM ({providerIds})) FROM {table} c WHERE (@name<>'' AND normalized_name=@name){match} ORDER BY {table}_id LIMIT 101",
+            $"(SELECT json_group_array(external_id) FROM ({providerIds})) FROM {table} c WHERE (@name<>'' AND (normalized_name=@name OR " +
+            $"(coalesce(normalized_name,'')='' AND trackstash_import_normalize(coalesce(name,{(kind == CatalogEntityKind.Artist ? "name" : "title")}))=@name))){match} ORDER BY {table}_id LIMIT 101",
             ("@name", normalizedName), ("@isrc", isrc));
         var items = new List<ReleaseImportCandidate>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

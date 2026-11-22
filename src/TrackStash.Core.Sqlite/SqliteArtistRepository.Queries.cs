@@ -20,6 +20,22 @@ internal sealed partial class SqliteArtistRepository
           FROM recording_artist_credit c LEFT JOIN release_recording p ON p.recording_id=c.recording_id
         )
         """;
+    private const string ArtistCoverageCte = """
+        , linked AS (
+          SELECT DISTINCT m.recording_id FROM media_file_recording_match m
+          JOIN media_file f ON f.media_file_id=m.media_file_id WHERE m.override_state IN (1,3)
+        ),
+        artist_recordings AS (
+          SELECT DISTINCT c.artist_id,CASE WHEN c.scope='release' THEN p.recording_id ELSE c.recording_id END AS recording_id
+          FROM credits c LEFT JOIN release_recording p ON c.scope='release' AND p.release_id=c.release_id
+          WHERE (@role IS NULL OR c.role=@role)
+            AND (@label IS NULL OR EXISTS(SELECT 1 FROM release_label_link ll WHERE ll.release_id=c.release_id AND ll.label_id=@label))
+        ),
+        coverage AS (
+          SELECT ar.artist_id,count(ar.recording_id) AS total,count(l.recording_id) AS covered
+          FROM artist_recordings ar LEFT JOIN linked l ON l.recording_id=ar.recording_id GROUP BY ar.artist_id
+        )
+        """;
     public async ValueTask<CatalogArtistPage> QueryAsync(ArtistQuery query, CancellationToken cancellationToken = default)
     {
         query.Validate();
@@ -30,23 +46,33 @@ internal sealed partial class SqliteArtistRepository
             AND ((@label IS NULL AND @role IS NULL) OR EXISTS(
               SELECT 1 FROM credits c WHERE c.artist_id=a.artist_id AND (@role IS NULL OR c.role=@role)
               AND (@label IS NULL OR EXISTS(SELECT 1 FROM release_label_link ll WHERE ll.release_id=c.release_id AND ll.label_id=@label))))
+            AND (@media IS NULL
+              OR (@media='no-tracks' AND coalesce(v.total,0)=0)
+              OR (@media='none' AND v.total>0 AND v.covered=0)
+              OR (@media='partial' AND v.covered>0 AND v.covered<v.total)
+              OR (@media='complete' AND v.total>0 AND v.covered=v.total))
             """;
         using var command = _connection.CreateCommand(); command.Transaction = _transaction;
         command.Parameters.AddWithValue("@q", query.Search ?? "");
         command.Parameters.AddWithValue("@label", query.LabelId ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@role", query.Role ?? (object)DBNull.Value);
-        command.CommandText = ArtistCreditsCte + $" SELECT count(*) FROM artist a WHERE {predicate}";
+        command.Parameters.AddWithValue("@media", query.Media ?? (object)DBNull.Value);
+        command.CommandText = ArtistCreditsCte + ArtistCoverageCte + $" SELECT count(*) FROM artist a LEFT JOIN coverage v ON v.artist_id=a.artist_id WHERE {predicate}";
         var total = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
-        command.CommandText = ArtistCreditsCte + $"""
-            SELECT a.artist_id,a.name,a.artist_kind,a.identity_status FROM artist a WHERE {predicate}
-            ORDER BY coalesce(a.name,'') COLLATE NOCASE,a.artist_id LIMIT @size OFFSET @offset
+        var direction = query.Descending ? "DESC" : "ASC";
+        var order = query.Sort == "missing" ? $"(coalesce(v.total,0)-coalesce(v.covered,0)) {direction}"
+            : $"coalesce(a.name,'') COLLATE NOCASE {direction}";
+        command.CommandText = ArtistCreditsCte + ArtistCoverageCte + $"""
+            SELECT a.artist_id,a.name,a.artist_kind,a.identity_status,coalesce(v.total,0),coalesce(v.covered,0)
+            FROM artist a LEFT JOIN coverage v ON v.artist_id=a.artist_id WHERE {predicate}
+            ORDER BY {order},a.artist_id LIMIT @size OFFSET @offset
             """;
         command.Parameters.AddWithValue("@size", query.PageSize);
         command.Parameters.AddWithValue("@offset", ((long)query.Page - 1) * query.PageSize);
         var items = new List<CatalogArtistSummary>();
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                items.Add(new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetString(2), reader.GetString(3), []));
+                items.Add(new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetString(2), reader.GetString(3), [], reader.GetInt32(4), reader.GetInt32(5)));
         for (var index = 0; index < items.Count; index++)
         {
             command.CommandText = ArtistCreditsCte + """

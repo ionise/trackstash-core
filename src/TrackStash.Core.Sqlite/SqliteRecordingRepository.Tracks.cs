@@ -57,8 +57,15 @@ internal sealed partial class SqliteRecordingRepository
         }
         var sort = query.EffectiveSort;
         var direction = query.EffectiveDescending ? "DESC" : "ASC";
+        if (query.Media is not null)
+            predicates.Add(query.Media == "none" ? "coalesce(l.copies,0)=0" : "coalesce(l.copies,0)>0");
         var source = $"""
-            WITH base AS (
+            WITH linked AS (
+              SELECT m.recording_id,count(*) AS copies FROM media_file_recording_match m
+              JOIN media_file f ON f.media_file_id=m.media_file_id
+              WHERE m.override_state IN (1,3) GROUP BY m.recording_id
+            ),
+            base AS (
               SELECT p.placement_id,p.recording_id,p.release_id,p.display_order,p.source_position,p.order_source,p.disc_number,p.track_number
               FROM release_recording p
               UNION ALL
@@ -69,9 +76,11 @@ internal sealed partial class SqliteRecordingRepository
               SELECT b.*,coalesce(t.title,t.name) AS title,t.mix_name,t.isrc,t.duration_ms,
                 coalesce(r.title,r.name) AS release_title,r.publish_date,r.new_release_date,
                 coalesce(r.publish_date,r.new_release_date) AS release_date,
+                coalesce(l.copies,0) AS linked_copies,
                 (SELECT count(DISTINCT x.release_id) FROM release_recording x WHERE x.recording_id=b.recording_id) AS release_count,
                 {(sort == "artist" ? PrimaryArtistKey : "''")} AS artist_key
               FROM base b JOIN recording t ON t.recording_id=b.recording_id LEFT JOIN release r ON r.release_id=b.release_id
+              LEFT JOIN linked l ON l.recording_id=b.recording_id
               WHERE {string.Join("\n AND ", predicates)}
             ),
             rows AS (
@@ -90,6 +99,7 @@ internal sealed partial class SqliteRecordingRepository
             "artist" => $"artist_key='',artist_key COLLATE NOCASE {direction},title COLLATE NOCASE,release_date IS NULL,release_date DESC",
             "release" => $"release_title IS NULL,release_title COLLATE NOCASE {direction},release_id,display_order",
             "order" => $"display_order IS NULL,display_order {direction}",
+            "copies" => $"linked_copies {direction},title COLLATE NOCASE",
             _ => $"release_date IS NULL,release_date {direction},release_title COLLATE NOCASE,release_id,display_order,title COLLATE NOCASE",
         };
         command.CommandText = source + " SELECT count(*) FROM rows";
