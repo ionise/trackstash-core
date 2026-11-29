@@ -49,7 +49,10 @@ internal sealed class SqliteEnrichmentRepository(SqliteConnection connection, Sq
             using var add = Command($"""
                 INSERT INTO {table}_external_ref({table}_id,source,external_id,is_primary,last_seen_utc,payload_json)
                 VALUES(@id,@source,@external,@primary,@utc,@payload)
-                ON CONFLICT({table}_id,source,external_id) DO NOTHING
+                ON CONFLICT({table}_id,source,external_id) DO UPDATE SET
+                    last_seen_utc=excluded.last_seen_utc,payload_json=excluded.payload_json
+                WHERE {table}_external_ref.last_seen_utc IS NOT excluded.last_seen_utc
+                   OR {table}_external_ref.payload_json IS NOT excluded.payload_json
                 """, ("@id", entity.Id), ("@source", reference.Source), ("@external", reference.ExternalId),
                 ("@primary", reference.IsPrimary ? 1 : 0), ("@utc", reference.LastSeenUtc?.ToString("O")), ("@payload", reference.PayloadJson));
             await add.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

@@ -1,7 +1,7 @@
 namespace TrackStash.Core.Storage;
 
 public sealed record ArtistQuery(int Page = 1, int PageSize = 25, string? Search = null, string? LabelId = null, string? Role = null,
-    string? Media = null, string? Sort = null, bool Descending = false)
+    string? Media = null, string? Sort = null, bool Descending = false, string? Initial = null)
 {
     public void Validate()
     {
@@ -12,6 +12,8 @@ public sealed record ArtistQuery(int Page = 1, int PageSize = 25, string? Search
             throw new ReleaseQueryValidationException("Artist media filter must be none, partial, complete or no-tracks.");
         if (Sort is not (null or "name" or "missing"))
             throw new ReleaseQueryValidationException("Artist sort must be name or missing.");
+        if (Initial is not null && (Initial.Length != 1 || !(Initial[0] is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or '#')))
+            throw new ReleaseQueryValidationException("Artist initial must be one letter A-Z or #.");
     }
 }
 public sealed record CatalogArtistSummary(string Id, string? Name, string Kind, string IdentityStatus, IReadOnlyList<string> Roles,

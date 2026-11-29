@@ -43,6 +43,9 @@ internal sealed partial class SqliteArtistRepository
             (@q='' OR instr(lower(coalesce(a.name,'')),lower(@q))>0
               OR instr(lower(coalesce(a.sort_name,'')),lower(@q))>0
               OR EXISTS(SELECT 1 FROM artist_alias al WHERE al.artist_id=a.artist_id AND instr(lower(al.value),lower(@q))>0))
+            AND (@initial IS NULL OR
+              (@initial='#' AND substr(lower(coalesce(nullif(a.normalized_name,''),ltrim(a.name),'')),1,1) NOT BETWEEN 'a' AND 'z')
+              OR substr(lower(coalesce(nullif(a.normalized_name,''),ltrim(a.name),'')),1,1)=lower(@initial))
             AND ((@label IS NULL AND @role IS NULL) OR EXISTS(
               SELECT 1 FROM credits c WHERE c.artist_id=a.artist_id AND (@role IS NULL OR c.role=@role)
               AND (@label IS NULL OR EXISTS(SELECT 1 FROM release_label_link ll WHERE ll.release_id=c.release_id AND ll.label_id=@label))))
@@ -54,6 +57,7 @@ internal sealed partial class SqliteArtistRepository
             """;
         using var command = _connection.CreateCommand(); command.Transaction = _transaction;
         command.Parameters.AddWithValue("@q", query.Search ?? "");
+        command.Parameters.AddWithValue("@initial", query.Initial ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@label", query.LabelId ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@role", query.Role ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@media", query.Media ?? (object)DBNull.Value);
