@@ -70,6 +70,12 @@ public interface ILabelRepository
 
     ValueTask<LabelUpdateResult> UpdateAsync(string labelId, string expectedVersion, LabelUpdate update, CancellationToken cancellationToken = default);
 
+    ValueTask<LabelReferenceAcceptanceResult> AcceptSonoVaultAsync(string labelId, string expectedVersion, string candidateId,
+        string candidateName, DateTimeOffset retrievedAt, CancellationToken cancellationToken = default);
+
+    ValueTask<LabelReferenceAcceptanceResult> RemoveSonoVaultAsync(string labelId, string expectedVersion, string candidateId,
+        CancellationToken cancellationToken = default);
+
     ValueTask<Label?> GetByIdAsync(string labelId, CancellationToken cancellationToken = default);
 
     ValueTask<Label?> GetByExternalRefAsync(string source, string externalId, CancellationToken cancellationToken = default);

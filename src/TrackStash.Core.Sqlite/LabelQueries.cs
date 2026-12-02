@@ -1,4 +1,6 @@
 using Microsoft.Data.Sqlite;
+using System.Globalization;
+using System.Text.Json;
 using TrackStash.Core.Normalization;
 using TrackStash.Core.Storage;
 
@@ -6,6 +8,86 @@ namespace TrackStash.Core.Sqlite;
 
 internal sealed partial class SqliteLabelRepository
 {
+    public async ValueTask<LabelReferenceAcceptanceResult> RemoveSonoVaultAsync(string labelId, string expectedVersion,
+        string candidateId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(candidateId);
+        await RejectRetiredAsync(labelId, cancellationToken).ConfigureAwait(false);
+        var label = await GetByIdAsync(labelId, cancellationToken).ConfigureAwait(false);
+        if (label is null) return new(LabelReferenceAcceptanceStatus.NotFound);
+        if (label.Version != expectedVersion) return new(LabelReferenceAcceptanceStatus.Stale);
+        using var command = _connection.CreateCommand();
+        command.Transaction = _transaction;
+        command.CommandText = """
+            DELETE FROM label_external_ref WHERE label_id=@id AND source='sonovault' AND external_id=@external;
+            """;
+        command.Parameters.AddWithValue("@id", labelId);
+        command.Parameters.AddWithValue("@external", candidateId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+            return new(LabelReferenceAcceptanceStatus.ReferenceNotFound);
+        command.CommandText = """
+            INSERT INTO label_observation(observation_id,label_id,original_label_id,field_name,value_json,source,
+                external_id,retrieved_utc,decision,reviewed_utc,reviewed_by)
+            VALUES(@observation,@id,@id,'identity',@value,'sonovault',@external,@reviewed,'rejected',@reviewed,'catalog operator');
+            """;
+        command.Parameters.AddWithValue("@observation", Guid.NewGuid().ToString("N"));
+        command.Parameters.AddWithValue("@value", JsonSerializer.Serialize(new { Id = candidateId, Action = "removed" }));
+        command.Parameters.AddWithValue("@reviewed", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return new(LabelReferenceAcceptanceStatus.Accepted, await GetByIdAsync(labelId, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async ValueTask<LabelReferenceAcceptanceResult> AcceptSonoVaultAsync(string labelId, string expectedVersion,
+        string candidateId, string candidateName, DateTimeOffset retrievedAt, CancellationToken cancellationToken = default)
+    {
+        if (!long.TryParse(candidateId, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number <= 0 ||
+            candidateId != number.ToString(CultureInfo.InvariantCulture) || string.IsNullOrWhiteSpace(candidateName))
+            throw new ArgumentException("A valid SonoVault identity and name are required.");
+        await RejectRetiredAsync(labelId, cancellationToken).ConfigureAwait(false);
+        var label = await GetByIdAsync(labelId, cancellationToken).ConfigureAwait(false);
+        if (label is null) return new(LabelReferenceAcceptanceStatus.NotFound);
+        if (label.Version != expectedVersion) return new(LabelReferenceAcceptanceStatus.Stale);
+        if (EntityNameNormalizer.NormalizeStrict(label.Name) == EntityNameNormalizer.NormalizeStrict("Not on Label"))
+            return new(LabelReferenceAcceptanceStatus.Placeholder);
+        using var owners = _connection.CreateCommand();
+        owners.Transaction = _transaction;
+        owners.CommandText = """
+            SELECT label_id,external_id FROM label_external_ref WHERE source='sonovault'
+            """;
+        await using var reader = await owners.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var already = false;
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var owner = reader.GetString(0);
+            var id = reader.GetString(1);
+            var same = long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var existing) && existing == number;
+            if (owner != labelId && same)
+                return new(LabelReferenceAcceptanceStatus.Conflict);
+            if (owner == labelId && same) already = true;
+        }
+        await reader.DisposeAsync().ConfigureAwait(false);
+        if (already) return new(LabelReferenceAcceptanceStatus.AlreadyAccepted, label);
+        var observationId = Guid.NewGuid().ToString("N");
+        using var command = _connection.CreateCommand();
+        command.Transaction = _transaction;
+        command.CommandText = """
+            INSERT INTO label_external_ref(label_id,source,external_id,is_primary,last_seen_utc,payload_json)
+            VALUES(@id,'sonovault',@external,0,@retrieved,@payload);
+            INSERT INTO label_observation(observation_id,label_id,original_label_id,field_name,value_json,source,
+                external_id,retrieved_utc,decision,reviewed_utc,reviewed_by)
+            VALUES(@observation,@id,@id,'identity',@value,'sonovault',@external,@retrieved,'accepted',@reviewed,'catalog operator');
+            """;
+        command.Parameters.AddWithValue("@id", labelId);
+        command.Parameters.AddWithValue("@external", candidateId);
+        command.Parameters.AddWithValue("@retrieved", retrievedAt.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("@reviewed", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("@observation", observationId);
+        command.Parameters.AddWithValue("@payload", JsonSerializer.Serialize(new { ObservationId = observationId }));
+        command.Parameters.AddWithValue("@value", JsonSerializer.Serialize(new { Id = candidateId, Name = candidateName }));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return new(LabelReferenceAcceptanceStatus.Accepted, await GetByIdAsync(labelId, cancellationToken).ConfigureAwait(false));
+    }
+
     public async ValueTask<LabelPage> QueryAsync(LabelQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
@@ -33,6 +115,9 @@ internal sealed partial class SqliteLabelRepository
               AND (@source IS NULL OR EXISTS (SELECT 1 FROM label_external_ref r
                     WHERE r.label_id = l.label_id AND r.source = @source
                       AND (@externalId IS NULL OR r.external_id = @externalId)))
+              AND (@sonovault IS NULL OR
+                   (@sonovault = 'linked') = EXISTS (SELECT 1 FROM label_external_ref r
+                     WHERE r.label_id = l.label_id AND r.source = 'sonovault'))
               AND (@media IS NULL
                 OR (@media='no-tracks' AND coalesce(v.total,0)=0)
                 OR (@media='none' AND v.total>0 AND v.covered=0)
@@ -46,6 +131,7 @@ internal sealed partial class SqliteLabelRepository
         cmd.Parameters.AddWithValue("@source", (object?)query.Source ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@externalId", (object?)query.ExternalId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@media", (object?)query.Media ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@sonovault", (object?)query.SonoVault ?? DBNull.Value);
         cmd.CommandText = source + $" SELECT COUNT(*) FROM label l LEFT JOIN coverage v ON v.label_id=l.label_id {filter}";
         var total = checked((int)(long)(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
         var column = query.SortBy switch

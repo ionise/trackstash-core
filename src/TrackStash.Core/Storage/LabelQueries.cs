@@ -13,6 +13,7 @@ public sealed record LabelQuery
     public LabelSortField SortBy { get; init; } = LabelSortField.Name;
     public bool Descending { get; init; }
     public string? Media { get; init; }
+    public string? SonoVault { get; init; }
 
     public void Validate()
     {
@@ -21,6 +22,8 @@ public sealed record LabelQuery
         if (!Enum.IsDefined(SortBy)) throw new ArgumentOutOfRangeException(nameof(SortBy));
         if (Media is not (null or "none" or "partial" or "complete" or "no-tracks"))
             throw new ArgumentException("Label media filter must be none, partial, complete or no-tracks.", nameof(Media));
+        if (SonoVault is not (null or "linked" or "unlinked"))
+            throw new ArgumentException("SonoVault filter must be linked or unlinked.", nameof(SonoVault));
         if (Source is not null && string.IsNullOrWhiteSpace(Source))
             throw new ArgumentException("Source cannot be blank.", nameof(Source));
         if (ExternalId is not null && string.IsNullOrWhiteSpace(ExternalId))
@@ -37,6 +40,9 @@ public sealed record LabelQuery
 public sealed record LabelListItem(string Id, string? Name, string? SortName, string Version, int RecordingCount = 0, int CoveredRecordingCount = 0);
 
 public sealed record LabelPage(IReadOnlyList<LabelListItem> Items, int Total, int Page, int PageSize);
+
+public enum LabelReferenceAcceptanceStatus { Accepted, AlreadyAccepted, NotFound, Stale, Conflict, Placeholder, ReferenceNotFound }
+public sealed record LabelReferenceAcceptanceResult(LabelReferenceAcceptanceStatus Status, Label? Label = null);
 
 public sealed record LabelUpdate
 {
