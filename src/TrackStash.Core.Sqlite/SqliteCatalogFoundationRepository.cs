@@ -201,6 +201,55 @@ internal sealed class SqliteCatalogFoundationRepository(SqliteConnection connect
         return owners;
     }
 
+    public async ValueTask<CatalogIdentityChange> ChangeSonoVaultIdentityAsync(CatalogEntityKind kind, string id, string expectedVersion,
+        string candidateId, bool accept, string? evidenceJson, DateTimeOffset retrievedAt, CancellationToken cancellationToken = default)
+    {
+        if (kind is not (CatalogEntityKind.Artist or CatalogEntityKind.Release) ||
+            !long.TryParse(candidateId, NumberStyles.None, CultureInfo.InvariantCulture, out var number) ||
+            number <= 0 || candidateId != number.ToString(CultureInfo.InvariantCulture))
+            throw new CatalogFoundationValidationException("A valid Artist or Release SonoVault identity is required.");
+        if (evidenceJson is not null)
+        {
+            try { using var document = JsonDocument.Parse(evidenceJson); }
+            catch (JsonException) { throw new CatalogFoundationValidationException("Identity evidence must be valid JSON."); }
+        }
+        CatalogIdentityChange? result = null;
+        await AtomicAsync(async () =>
+        {
+            var current = await Expect(kind, id, expectedVersion, cancellationToken).ConfigureAwait(false);
+            var before = await ReadEntity(kind, id, cancellationToken).ConfigureAwait(false)
+                ?? throw new CatalogFoundationConflictException("Catalog entity does not exist.");
+            var matches = (await ListReferenceOwnersAsync(kind, "sonovault", cancellationToken).ConfigureAwait(false))
+                .Where(r => long.TryParse(r.ExternalId, NumberStyles.None, CultureInfo.InvariantCulture, out var existing) && existing == number).ToArray();
+            if (accept && matches.Any(r => r.OwnerId != id))
+                throw new CatalogFoundationConflictException("SonoVault identity already belongs to another entity.");
+            var owned = matches.Where(r => r.OwnerId == id).ToArray();
+            if (accept && owned.Length > 0)
+            {
+                result = new(current.Version, false);
+                return;
+            }
+            if (!accept && owned.Length == 0)
+                throw new CatalogFoundationConflictException("SonoVault identity is not linked to this entity.");
+            var table = Table(kind);
+            if (accept)
+                await ExecuteAsync($"""
+                    INSERT INTO {table}_external_ref({table}_id,source,external_id,is_primary,last_seen_utc,payload_json)
+                    VALUES(@id,'sonovault',@external,0,@retrieved,@payload)
+                    """, cancellationToken, ("@id", id), ("@external", candidateId),
+                    ("@retrieved", retrievedAt.ToString("O", CultureInfo.InvariantCulture)), ("@payload", evidenceJson)).ConfigureAwait(false);
+            else
+                foreach (var reference in owned)
+                    await ExecuteAsync($"DELETE FROM {table}_external_ref WHERE {table}_id=@id AND source='sonovault' AND external_id=@external",
+                        cancellationToken, ("@id", id), ("@external", reference.ExternalId)).ConfigureAwait(false);
+            var after = await ReadEntity(kind, id, cancellationToken).ConfigureAwait(false)
+                ?? throw new CatalogFoundationConflictException("Catalog entity disappeared.");
+            await Audit(table, id, accept ? "accept_sonovault_identity" : "remove_sonovault_identity", before, after, cancellationToken).ConfigureAwait(false);
+            result = new((await GetMetadataAsync(kind, id, cancellationToken).ConfigureAwait(false))!.Version, true);
+        }, cancellationToken).ConfigureAwait(false);
+        return result!;
+    }
+
     public ValueTask<IReadOnlyList<CatalogCredit>> GetCreditsAsync(CatalogEntityKind kind, string id, CancellationToken cancellationToken = default)
     {
         if (kind == CatalogEntityKind.Artist) throw new CatalogFoundationValidationException("Artists do not own contributor credits.");

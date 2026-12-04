@@ -15,6 +15,7 @@ public sealed record ReleasePlacement(string Id, string ReleaseId, string Record
     IReadOnlyList<CatalogCredit> Credits, IReadOnlyList<EntityReference> ExternalReferences);
 
 public sealed record ExternalReferenceOwner(string ExternalId, string OwnerId);
+public sealed record CatalogIdentityChange(string Version, bool Changed);
 
 public sealed class CatalogFoundationValidationException(string message) : Exception(message);
 public sealed class CatalogFoundationConflictException(string message) : Exception(message);
@@ -29,6 +30,9 @@ public interface ICatalogFoundationRepository
     ValueTask<IReadOnlyList<string>> FindReferenceOwnersAsync(CatalogEntityKind kind, string source, string externalId, CancellationToken cancellationToken = default);
     /// <summary>Lists every external ID from one source with its owning entity, ordered by external ID then owner.</summary>
     ValueTask<IReadOnlyList<ExternalReferenceOwner>> ListReferenceOwnersAsync(CatalogEntityKind kind, string source, CancellationToken cancellationToken = default);
+    /// <summary>Conditionally add or remove a SonoVault identity, preserving other fields and auditing the change.</summary>
+    ValueTask<CatalogIdentityChange> ChangeSonoVaultIdentityAsync(CatalogEntityKind kind, string id, string expectedVersion,
+        string candidateId, bool accept, string? evidenceJson, DateTimeOffset retrievedAt, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<CatalogCredit>> GetCreditsAsync(CatalogEntityKind kind, string id, CancellationToken cancellationToken = default);
     ValueTask SaveCreditAsync(CatalogEntityKind kind, string entityId, string expectedVersion, CatalogCredit credit, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<ReleasePlacement>> GetPlacementsAsync(string releaseId, CancellationToken cancellationToken = default);
